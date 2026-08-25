@@ -11,7 +11,6 @@ import androidx.mediarouter.app.MediaRouteChooserDialog
 import androidx.mediarouter.media.MediaRouteSelector
 import androidx.mediarouter.media.MediaRouter
 import com.getcapacitor.PluginCall
-import com.google.android.exoplayer2.ext.cast.SessionAvailabilityListener
 import com.google.android.gms.cast.*
 import com.google.android.gms.cast.framework.*
 import org.json.JSONObject
@@ -25,26 +24,6 @@ class CastManager constructor(val mainActivity:Activity) {
   private fun switchToPlayer(useCastPlayer:Boolean) {
     Handler(Looper.getMainLooper()).post() {
       playerNotificationService?.switchToPlayer(useCastPlayer)
-    }
-  }
-
-  private inner class CastSessionAvailabilityListener : SessionAvailabilityListener {
-
-    /**
-     * Called when a Cast session has started and the user wishes to control playback on a
-     * remote Cast receiver rather than play audio locally.
-     */
-    override fun onCastSessionAvailable() {
-      Log.d(tag, "SessionAvailabilityListener: onCastSessionAvailable")
-      switchToPlayer(true)
-    }
-
-    /**
-     * Called when a Cast session has ended and the user wishes to control playback locally.
-     */
-    override fun onCastSessionUnavailable() {
-      Log.d(tag, "onCastSessionUnavailable")
-      switchToPlayer(false)
     }
   }
 
@@ -270,20 +249,9 @@ class CastManager constructor(val mainActivity:Activity) {
         Log.d(tag, "CAST SESSION STARTED ${castSession.castDevice?.friendlyName}")
         getSessionManager()?.removeSessionManagerListener(this, CastSession::class.java)
 
-        val castContext = CastContext.getSharedInstance(mainActivity)
-
-        playerNotificationService?.let {
-          if (it.castPlayer == null) {
-            Log.d(tag, "Initializing castPlayer on session started - switch to cast player")
-            it.castPlayer = CastPlayer(castContext).apply {
-              addListener(PlayerListener(it))
-              setSessionAvailabilityListener(CastSessionAvailabilityListener())
-            }
-            switchToPlayer(true)
-          } else {
-            Log.d(tag, "castPlayer is already initialized on session started")
-          }
-        }
+        // The player belongs to the service, which created it at startup. Only the switch is a
+        // user action, and that is what this listener is for.
+        switchToPlayer(true)
       }
 
       override fun onSessionStartFailed(castSession: CastSession, error: Int) {

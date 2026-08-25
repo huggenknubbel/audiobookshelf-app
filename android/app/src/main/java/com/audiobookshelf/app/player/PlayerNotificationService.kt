@@ -30,6 +30,7 @@ import androidx.media.utils.MediaConstants
 import com.audiobookshelf.app.BuildConfig
 import com.audiobookshelf.app.R
 import com.audiobookshelf.app.data.*
+import com.google.android.gms.cast.framework.CastContext
 import com.audiobookshelf.app.data.DeviceInfo
 import com.audiobookshelf.app.device.DeviceManager
 import com.audiobookshelf.app.managers.DbManager
@@ -113,6 +114,11 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
   lateinit var sleepTimerManager: SleepTimerManager
   lateinit var mediaProgressSyncer: MediaProgressSyncer
+
+  // One instance, registered on whichever player is in charge. Keeping it on both meant a cast
+  // player watching a session in the background drove the syncer and the sleep timer of local
+  // playback, and every callback needed a guard to say so.
+  private val playerListener by lazy { PlayerListener(this) }
 
   private var notificationId = 10
   private var channelId = "audiobookshelf_channel"
@@ -215,6 +221,13 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   override fun onTaskRemoved(rootIntent: Intent?) {
     super.onTaskRemoved(rootIntent)
     Log.d(tag, "onTaskRemoved")
+
+    // Playback on a cast receiver outlives the app being swiped away. Stopping here would leave the
+    // receiver playing with nothing left to keep the progress in sync or to control it.
+    if (castPlayer != null && currentPlayer == castPlayer && currentPlaybackSession != null) {
+      AbsLogger.info("PlayerNotificationService", "onTaskRemoved: Keeping service alive, playback is running on a cast device")
+      return
+    }
 
     stopSelf()
   }
@@ -383,6 +396,28 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     initializeMPlayer()
     currentPlayer = mPlayer
+    initializeCastPlayer()
+  }
+
+  /**
+   * Creates the cast player here rather than when a user picks a device.
+   *
+   * It registers its own session listener, so from now on the service hears about a cast session
+   * ending even after the activity is gone - which is what casting outliving the app requires, and
+   * what Google's guidance for audio apps asks for. Creating it on demand from the activity meant
+   * nothing was left to notice.
+   */
+  private fun initializeCastPlayer() {
+    try {
+      val castContext = CastContext.getSharedInstance(ctx)
+      castPlayer = CastPlayer(castContext).apply {
+        // Switching to the cast player is a user action, see CastManager.requestSession - only its
+        // end has to reach the service, and it is what brings playback back to this device
+        onCastSessionEnded = { Handler(Looper.getMainLooper()).post { switchToPlayer(false) } }
+      }
+    } catch (e: Exception) {
+      Log.e(tag, "initializeCastPlayer: Cast is not available on this device: ${e.message}")
+    }
   }
 
   private fun initializeMPlayer() {
@@ -403,7 +438,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
                     .setSeekForwardIncrementMs(deviceSettings.jumpForwardTimeMs)
                     .build()
     mPlayer.setHandleAudioBecomingNoisy(true)
-    mPlayer.addListener(PlayerListener(this))
+    mPlayer.addListener(playerListener)
     val audioAttributes: AudioAttributes =
             AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -702,6 +737,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       } else {
         Log.d(tag, "switchToPlayer: Switching to cast player from exo player stop exo player")
         mPlayer.stop()
+        mPlayer.removeListener(playerListener)
+        castPlayer?.addListener(playerListener)
       }
     } else {
       if (currentPlayer == mPlayer) {
@@ -710,8 +747,13 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       } else if (castPlayer != null) {
         Log.d(tag, "switchToPlayer: Switching to exo player from cast player stop cast player")
         castPlayer?.stop()
+        castPlayer?.removeListener(playerListener)
+        mPlayer.addListener(playerListener)
       }
     }
+
+    // The player taking over reports its state from scratch, and lazyIsPlaying is static
+    PlayerListener.lazyIsPlaying = false
 
     if (currentPlaybackSession == null) {
       Log.e(tag, "switchToPlayer: No Current playback session")

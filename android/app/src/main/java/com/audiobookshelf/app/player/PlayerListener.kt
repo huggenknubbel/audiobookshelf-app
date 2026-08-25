@@ -115,6 +115,7 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
   }
 
   override fun onEvents(player: Player, events: Player.Events) {
+
     Log.d(tag, "onEvents ${playerNotificationService.getMediaPlayer()} | ${events.size()}")
 
     if (events.contains(Player.EVENT_POSITION_DISCONTINUITY)) {

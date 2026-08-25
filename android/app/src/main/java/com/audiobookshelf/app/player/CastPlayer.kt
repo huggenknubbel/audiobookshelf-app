@@ -14,7 +14,6 @@ import com.google.android.exoplayer2.MediaMetadata
 import com.google.android.exoplayer2.Player.*
 import com.google.android.exoplayer2.Tracks.Group
 import com.google.android.exoplayer2.audio.AudioAttributes
-import com.google.android.exoplayer2.ext.cast.SessionAvailabilityListener
 import com.google.android.exoplayer2.source.TrackGroup
 import com.google.android.exoplayer2.source.TrackGroupArray
 import com.google.android.exoplayer2.text.CueGroup
@@ -60,7 +59,11 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
 
   var currentMediaItems:List<MediaItem> = mutableListOf()
   var remoteMediaClient:RemoteMediaClient? = null
-  var sessionAvailabilityListener:SessionAvailabilityListener? = null
+  /**
+   * Called when the cast session is over for good. Deliberately not on suspension: the receiver
+   * keeps playing then and the framework reconnects.
+   */
+  var onCastSessionEnded: (() -> Unit)? = null
   var myCurrentTimeline: CastTimeline
   val timelineTracker: CastTimelineTracker
   val period: Timeline.Period
@@ -172,18 +175,12 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
     }
     this.remoteMediaClient = remoteMediaClient
     if (remoteMediaClient != null) {
-      sessionAvailabilityListener?.let {
-        it.onCastSessionAvailable()
-      }
-
       remoteMediaClient.registerCallback(statusListener)
       remoteMediaClient.addProgressListener(statusListener, PROGRESS_REPORT_PERIOD_MS)
       updateInternalStateAndNotifyIfChanged()
     } else {
       updateTimelineAndNotifyIfChanged()
-      sessionAvailabilityListener?.let {
-        it.onCastSessionUnavailable()
-      }
+      onCastSessionEnded?.invoke()
     }
   }
 
@@ -537,11 +534,6 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
 
   private fun getMediaStatus():MediaStatus? {
     return remoteMediaClient?.mediaStatus
-  }
-
-  @JvmName("setSessionAvailabilityListener1")
-  fun setSessionAvailabilityListener(listener: SessionAvailabilityListener) {
-    sessionAvailabilityListener = listener
   }
 
   override fun getApplicationLooper(): Looper {
