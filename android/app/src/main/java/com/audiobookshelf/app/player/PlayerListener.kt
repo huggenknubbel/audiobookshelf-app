@@ -45,6 +45,9 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
 
     // Goal of these 2 if statements and the lazyIsPlaying is to ignore this event when it is triggered by a seek
     //  When a seek occurs the player is paused and buffering, then plays again right afterwards.
+    // Buffering holds the cast lock too, so this runs before the event is dropped below
+    playerNotificationService.updateCastWakeLock()
+
     if (!isPlaying && player.playbackState == Player.STATE_BUFFERING) {
       Log.d(tag, "onIsPlayingChanged: Pause event when buffering is ignored")
       return

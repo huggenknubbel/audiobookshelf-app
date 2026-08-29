@@ -120,6 +120,12 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   // drove the syncer and sleep timer of local playback
   private val playerListener by lazy { PlayerListener(this) }
 
+  /**
+   * Held while playback runs on a cast device: nothing plays locally then, so nothing else keeps
+   * the device out of suspend, and a suspended CPU drops the connection to the receiver.
+   */
+  private var castWakeLock: PowerManager.WakeLock? = null
+  private val castWakeLockTimeoutMs = 5 * 60 * 1000L
 
   private var notificationId = 10
   private var channelId = "audiobookshelf_channel"
@@ -211,6 +217,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     isClosed = true
     DeviceManager.widgetUpdater?.onPlayerChanged(this)
 
+    releaseCastWakeLock()
 
     playerNotificationManager.setPlayer(null)
     mPlayer.release()
@@ -269,6 +276,11 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     // Initialize Media Progress Syncer
     mediaProgressSyncer = MediaProgressSyncer(this, apiHandler)
+
+    castWakeLock =
+            (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "audiobookshelf:cast")
+                    .apply { setReferenceCounted(false) }
 
     // Initialize shake sensor
     Log.d(tag, "onCreate Register sensor listener ${mAccelerometer?.isWakeUpSensor}")
@@ -825,6 +837,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
               mPlayer
             }
 
+    updateCastWakeLock()
     clientEventEmitter?.onMediaPlayerChanged(getMediaPlayer())
 
     currentPlaybackSession?.let {
@@ -1233,6 +1246,40 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     } else {
       castSessionAwaitingWrite = playbackSession.id
     }
+    updateCastWakeLock()
+  }
+
+  /**
+   * Holds the wake lock while playback runs on a cast device. Buffering counts as playing, or the
+   * lock would be dropped and re-taken on every rebuffer.
+   */
+  fun updateCastWakeLock() {
+    val isCasting = castPlayer != null && currentPlayer == castPlayer
+
+    // A suspended session has no client. Leaving the lock exactly as it is lets its timeout expire
+    // rather than re-arming it forever for a connection that may never come back.
+    if (isCasting && castPlayer?.remoteMediaClient == null) return
+
+    val isBuffering =
+            currentPlayer.playWhenReady && currentPlayer.playbackState == Player.STATE_BUFFERING
+
+    if (isCasting && !isClosed && (currentPlayer.isPlaying || isBuffering)) {
+      try {
+        castWakeLock?.acquire(castWakeLockTimeoutMs) // Re-arms the timeout when already held
+      } catch (e: Exception) {
+        Log.e(tag, "Failed to acquire the cast wake lock $e")
+      }
+    } else {
+      releaseCastWakeLock()
+    }
+  }
+
+  private fun releaseCastWakeLock() {
+    try {
+      if (castWakeLock?.isHeld == true) castWakeLock?.release()
+    } catch (e: Exception) {
+      Log.e(tag, "Failed to release the cast wake lock $e")
+    }
   }
 
   fun closePlayback(calledOnError: Boolean? = false) {
@@ -1276,6 +1323,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       }
     }
 
+    releaseCastWakeLock()
 
     currentPlaybackSession = null
     mediaProgressSyncer.reset()

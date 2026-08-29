@@ -81,6 +81,10 @@ class MediaProgressSyncer(
     listeningTimerTask =
             Timer("ListeningTimer", false).schedule(15000L, 15000L) {
               Handler(Looper.getMainLooper()).post() {
+                // Outside the isPlaying check: buffering does not count as playing, and a long
+                // enough stall would let the cast wake lock's timeout run out mid playback
+                playerNotificationService.updateCastWakeLock()
+
                 if (playerNotificationService.currentPlayer.isPlaying) {
                   // Set auto sleep timer if enabled and within start/end time
                   playerNotificationService.sleepTimerManager.checkAutoSleepTimer()
