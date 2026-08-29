@@ -30,6 +30,7 @@ import androidx.media.utils.MediaConstants
 import com.audiobookshelf.app.BuildConfig
 import com.audiobookshelf.app.R
 import com.audiobookshelf.app.data.*
+import com.google.android.gms.cast.MediaStatus
 import com.google.android.gms.cast.framework.CastContext
 import com.audiobookshelf.app.data.DeviceInfo
 import com.audiobookshelf.app.device.DeviceManager
@@ -115,10 +116,10 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   lateinit var sleepTimerManager: SleepTimerManager
   lateinit var mediaProgressSyncer: MediaProgressSyncer
 
-  // One instance, registered on whichever player is in charge. Keeping it on both meant a cast
-  // player watching a session in the background drove the syncer and the sleep timer of local
-  // playback, and every callback needed a guard to say so.
+  // One instance, registered on whichever player is in charge - on both, a background cast player
+  // drove the syncer and sleep timer of local playback
   private val playerListener by lazy { PlayerListener(this) }
+
 
   private var notificationId = 10
   private var channelId = "audiobookshelf_channel"
@@ -129,6 +130,9 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
   private val metadataScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
   private var metadataArtJob: Job? = null
+
+  // A cast session adopted while paused: the syncer never ran for it, so nothing holds its position
+  private var castSessionAwaitingWrite: String? = null
 
   private var isAndroidAuto = false
 
@@ -207,6 +211,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     isClosed = true
     DeviceManager.widgetUpdater?.onPlayerChanged(this)
 
+
     playerNotificationManager.setPlayer(null)
     mPlayer.release()
     castPlayer?.release()
@@ -222,8 +227,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     super.onTaskRemoved(rootIntent)
     Log.d(tag, "onTaskRemoved")
 
-    // Playback on a cast receiver outlives the app being swiped away. Stopping here would leave the
-    // receiver playing with nothing left to keep the progress in sync or to control it.
+    // Cast playback outlives the app being swiped away, and stopping here would leave the receiver
+    // playing with nothing left to sync or control it
     if (castPlayer != null && currentPlayer == castPlayer && currentPlaybackSession != null) {
       AbsLogger.info("PlayerNotificationService", "onTaskRemoved: Keeping service alive, playback is running on a cast device")
       return
@@ -400,20 +405,17 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   /**
-   * Creates the cast player here rather than when a user picks a device.
-   *
-   * It registers its own session listener, so from now on the service hears about a cast session
-   * ending even after the activity is gone - which is what casting outliving the app requires, and
-   * what Google's guidance for audio apps asks for. Creating it on demand from the activity meant
-   * nothing was left to notice.
+   * Created here rather than when a user picks a device: its session listener is what lets the
+   * service hear a cast session end after the activity is gone.
    */
   private fun initializeCastPlayer() {
     try {
       val castContext = CastContext.getSharedInstance(ctx)
       castPlayer = CastPlayer(castContext).apply {
-        // Switching to the cast player is a user action, see CastManager.requestSession - only its
-        // end has to reach the service, and it is what brings playback back to this device
-        onCastSessionEnded = { Handler(Looper.getMainLooper()).post { switchToPlayer(false) } }
+        // Switching to the cast player is a user action, see CastManager.requestSession - only the
+        // end has to reach the service. Not posted: already on the main thread, and a delayed end
+        // could switch a newly started session back to local.
+        onCastSessionEnded = { switchToPlayer(false) }
       }
     } catch (e: Exception) {
       Log.e(tag, "initializeCastPlayer: Cast is not available on this device: ${e.message}")
@@ -455,11 +457,50 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   /*
     User callable methods
   */
+  /**
+   * Writes out the session on its way out, then runs [onFinished]. Serialized, or closing it on the
+   * server and starting the next one overtake the write.
+   */
+  private fun finishCurrentSession(shouldSync: Boolean, onFinished: () -> Unit) {
+    val session = currentPlaybackSession
+    val needsPositionWrite = shouldSync && session != null && castSessionAwaitingWrite == session.id
+    castSessionAwaitingWrite = null
+
+    // The syncer owns it, so its stop writes both the position and the time listened
+    if (session == null || mediaProgressSyncer.currentPlaybackSession?.id == session.id) {
+      return mediaProgressSyncer.stop(shouldSync, onFinished)
+    }
+
+    if (!needsPositionWrite) {
+      mediaProgressSyncer.reset()
+      return onFinished()
+    }
+
+    mediaProgressSyncer.syncCastSessionPosition(session.clone(), getCurrentTimeSeconds()) {
+      mediaProgressSyncer.reset()
+      onFinished()
+    }
+  }
+
   fun preparePlayer(
           playbackSession: PlaybackSession,
           playWhenReady: Boolean,
           playbackRate: Float?
   ) {
+    // A cast session being replaced is written out before the next one starts, or the syncer sends
+    // the new position under the old id. In preparePlayer so Android Auto and the media session are
+    // covered too, and ahead of the service start: starting a foreground service commits to posting
+    // a notification within seconds, which this cannot do while it waits for the network.
+    val replaced = currentPlaybackSession
+    if (replaced != null && getMediaPlayer() == PLAYER_CAST && replaced.id != playbackSession.id) {
+      return finishCurrentSession(true) {
+        currentPlaybackSession = null
+        Handler(Looper.getMainLooper()).post {
+          preparePlayer(playbackSession, playWhenReady, playbackRate)
+        }
+      }
+    }
+
     if (!isStarted) {
       Log.i(tag, "preparePlayer: foreground service not started - Starting service --")
       Intent(ctx, PlayerNotificationService::class.java).also { intent ->
@@ -752,7 +793,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       }
     }
 
-    // The player taking over reports its state from scratch, and lazyIsPlaying is static
+    // lazyIsPlaying is static: left set, it swallows the first play event of the player taking over
     PlayerListener.lazyIsPlaying = false
 
     if (currentPlaybackSession == null) {
@@ -824,7 +865,20 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     remoteVolumeProvider = null
   }
 
+  /**
+   * The offset of the track the receiver is on, from the custom data sent with the media. The
+   * timeline stays empty for a while after joining, and a later track would read as the first.
+   */
+  private fun getCastTrackStartOffsetMs(): Long? {
+    val client = castPlayer?.remoteMediaClient ?: return null
+    val customData = (client.currentItem?.media ?: client.mediaInfo)?.customData ?: return null
+
+    return if (customData.has("trackStartOffsetMs")) customData.optLong("trackStartOffsetMs") else null
+  }
+
   fun getCurrentTrackStartOffsetMs(): Long {
+    if (currentPlayer == castPlayer) getCastTrackStartOffsetMs()?.let { return it }
+
     return if (currentPlayer.mediaItemCount > 1) {
       val windowIndex = currentPlayer.currentMediaItemIndex
       val currentTrackStartOffset = currentPlaybackSession?.getTrackStartOffsetMs(windowIndex) ?: 0L
@@ -1066,41 +1120,162 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     mediaProgressSyncer.currentPlaybackSession?.let { setMediaSessionConnectorCustomActions(it) }
   }
 
-  fun closePlayback(calledOnError: Boolean? = false) {
-    Log.d(tag, "closePlayback")
-    val config = DeviceManager.serverConnectionConfig
+  /**
+   * Brings the client up to date with cast playback, and takes over a session left on a receiver.
+   * Called once the UI is ready, which both halves need: listeners exist and the server is known.
+   */
+  fun restoreCastPlayback() {
+    val session = currentPlaybackSession
 
-    val isLocal = mediaProgressSyncer.currentIsLocal
-    val currentSessionId = mediaProgressSyncer.currentSessionId
-    if (mediaProgressSyncer.listeningTimerRunning) {
-      Log.i(tag, "About to close playback so stopping media progress syncer first")
+    // A session here already, so the UI only needs to hear about it and no receiver is asked
+    if (session != null) {
+      announcePlaybackToClient(session)
+      return
+    }
 
-      mediaProgressSyncer.stop(
-              calledOnError == false
-      ) { // If closing on error then do not sync progress (causes exception)
-        Log.d(tag, "Media Progress syncer stopped")
-        // If not local session then close on server
-        if (!isLocal && currentSessionId != "") {
-          apiHandler.closePlaybackSession(currentSessionId, config) {
-            Log.d(tag, "Closed playback session $currentSessionId")
-          }
+    castPlayer?.requestReceiverStatus { takeOverReceiverSession() }
+  }
+
+  private fun announcePlaybackToClient(playbackSession: PlaybackSession) {
+    clientEventEmitter?.onPlaybackSession(playbackSession)
+    clientEventEmitter?.onMediaPlayerChanged(getMediaPlayer())
+    clientEventEmitter?.onPlayingUpdate(currentPlayer.isPlaying)
+    // Ready, not idle - reporting idle leaves the player stuck loading when picked up paused
+    sendClientMetadata(PlayerState.READY)
+    sleepTimerManager.sendCurrentSleepTimerState()
+  }
+
+  /**
+   * Takes over a session the receiver is playing, if it is one of ours. Matched exactly on the
+   * session and server id sent as custom data - the library item would match a newer session too.
+   */
+  private fun takeOverReceiverSession(): Boolean {
+    if (currentPlaybackSession != null) return true
+
+    val client = castPlayer?.remoteMediaClient ?: return false
+
+    // Loading says nothing yet, so the receiver is asked again rather than turning down a session
+    // that is on its way in. Idle is an answer: it was stopped or has finished.
+    when (client.mediaStatus?.playerState) {
+      null, MediaStatus.PLAYER_STATE_LOADING, MediaStatus.PLAYER_STATE_UNKNOWN -> return false
+      MediaStatus.PLAYER_STATE_IDLE -> return true
+    }
+
+    // mediaInfo is empty for queue based playback until the current item is resolved
+    val customData = (client.currentItem?.media ?: client.mediaInfo)?.customData ?: return false
+    val sessionId = customData.optString("playbackSessionId")
+    val serverConnectionConfigId = customData.optString("serverConnectionConfigId")
+    if (sessionId.isEmpty() || !customData.has("trackStartOffsetMs")) return true
+
+    // Syncing and closing go to the connected server, so a session of another one is not ours
+    if (DeviceManager.serverConnectionConfigId != serverConnectionConfigId) return true
+
+    val lastPlaybackSession = DeviceManager.deviceData.lastPlaybackSession ?: return true
+    if (lastPlaybackSession.id != sessionId ||
+                    lastPlaybackSession.serverConnectionConfigId.orEmpty() != serverConnectionConfigId
+    ) {
+      AbsLogger.info("PlayerNotificationService", "takeOverReceiverSession: Receiver is playing session $sessionId, last session here was ${lastPlaybackSession.id} - leaving it alone")
+      return true
+    }
+
+    AbsLogger.info("PlayerNotificationService", "takeOverReceiverSession: Picking up session $sessionId from the receiver")
+    switchToPlayer(true)
+
+    // A clone, not the stored session itself: it was read back from storage, where kryo keeps a
+    // cover bitmap that has no native backing left. Handing one of those to the media session takes
+    // the process down; the clone carries none.
+    restoreCastPlaybackSession(lastPlaybackSession.clone())
+    return true
+  }
+
+  /**
+   * Adopts a session already playing on a receiver. Deliberately not through preparePlayer, which
+   * would load the media again and restart it - the audio is fine, only this side lost track of it.
+   */
+  private fun restoreCastPlaybackSession(playbackSession: PlaybackSession) {
+    isClosed = false
+    playbackSession.mediaPlayer = PLAYER_CAST
+    currentPlaybackSession = playbackSession
+
+    setMediaSessionConnectorCustomActions(playbackSession)
+    metadataArtJob?.cancel()
+    metadataArtJob =
+            playbackSession.resolveCoverBitmapAsync(ctx, metadataScope) {
+              mediaSessionConnector.invalidateMediaSessionMetadata()
+            }
+    mediaSessionConnector.invalidateMediaSessionMetadata()
+
+    // The receiver knows the real position; the stored one is from before contact was lost. Zero
+    // is a position like any other here, the offset comes from the custom data either way.
+    playbackSession.currentTime = getCurrentTimeSeconds()
+
+    DeviceManager.setLastPlaybackSession(playbackSession)
+    DeviceManager.widgetUpdater?.onPlayerChanged(this)
+
+    PlayerListener.lazyIsPlaying = currentPlayer.isPlaying
+    announcePlaybackToClient(playbackSession)
+
+    // Only actual playback starts the listening clock; counting buffer time would book it as time
+    // listened. A session picked up paused stays with the service alone, which is why its position
+    // has to be written by hand when it is closed or replaced.
+    if (currentPlayer.isPlaying) {
+      mediaProgressSyncer.play(playbackSession)
+
+      // Started only for a session that is playing, and only here: the service is promoted to the
+      // foreground by the ongoing notification the player posts, and a paused one posts none - the
+      // system kills a service that was started as foreground and never got there.
+      if (!isStarted) {
+        Log.i(tag, "restoreCastPlaybackSession: foreground service not started - Starting service --")
+        Intent(ctx, PlayerNotificationService::class.java).also { intent ->
+          ContextCompat.startForegroundService(ctx, intent)
         }
       }
     } else {
-      // If not local session then close on server
-      if (!isLocal && currentSessionId != "") {
+      castSessionAwaitingWrite = playbackSession.id
+    }
+  }
+
+  fun closePlayback(calledOnError: Boolean? = false) {
+    Log.d(tag, "closePlayback")
+    val closingSession = currentPlaybackSession ?: mediaProgressSyncer.currentPlaybackSession
+    val isLocal = closingSession?.isLocal == true
+    val currentSessionId = closingSession?.id ?: ""
+
+    // The session's own server, not whichever one is connected now: a session taken over from a
+    // receiver can outlive a server switch, and closing it against another server either fails or
+    // hits an unrelated session there.
+    val config =
+            DeviceManager.serverConnectionConfig?.takeIf {
+              it.id == closingSession?.serverConnectionConfigId
+            }
+    Log.i(tag, "About to close playback so writing out the session first")
+    finishCurrentSession(calledOnError == false) {
+      if (!isLocal && currentSessionId != "" && config != null) {
         apiHandler.closePlaybackSession(currentSessionId, config) {
           Log.d(tag, "Closed playback session $currentSessionId")
         }
       }
     }
 
-    try {
-      currentPlayer.stop()
-      currentPlayer.clearMediaItems()
-    } catch (e: Exception) {
-      Log.e(tag, "Exception clearing exoplayer $e")
+    // Casting: ending the session is what stops the receiver, and true so the receiver application
+    // stops with it. release() deliberately does not do this - it also runs when the app is swiped
+    // away, where the receiver should keep playing. Closing playback is the explicit act.
+    // Sending the player a stop first and disconnecting immediately after only raced itself.
+    if (currentPlayer == castPlayer) {
+      try {
+        CastContext.getSharedInstance(ctx).sessionManager.endCurrentSession(true)
+      } catch (e: Exception) {
+        Log.e(tag, "closePlayback: Failed to end the cast session $e")
+      }
+    } else {
+      try {
+        currentPlayer.stop()
+        currentPlayer.clearMediaItems()
+      } catch (e: Exception) {
+        Log.e(tag, "Exception clearing exoplayer $e")
+      }
     }
+
 
     currentPlaybackSession = null
     mediaProgressSyncer.reset()

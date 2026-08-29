@@ -113,8 +113,8 @@ class MainActivity : BridgeActivity() {
   }
 
   override fun onDestroy() {
-    // Unbound but not stopped: playback on a cast receiver carries on without this activity, and
-    // leaving the binding behind leaks it into a service that outlives it.
+    // Unbound but not stopped: cast playback carries on without this activity, and the binding
+    // would leak into a service that outlives it
     if (mBounded) {
       try {
         unbindService(mConnection)

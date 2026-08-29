@@ -19,6 +19,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.google.android.exoplayer2.MediaItem
 import com.google.android.exoplayer2.MediaMetadata
 import com.google.android.gms.cast.MediaInfo
+import org.json.JSONObject
 import com.google.android.gms.cast.MediaQueueItem
 import com.google.android.gms.common.images.WebImage
 import kotlinx.coroutines.CoroutineScope
@@ -378,6 +379,15 @@ class PlaybackSession(
                       setContentType(audioTrack.mimeType ?: "")
                       setMetadata(castMetadata)
                       setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+                      // The receiver otherwise only knows a track url: the ids identify a running
+                      // session later, the offset places the position it reports
+                      setCustomData(
+                              JSONObject().apply {
+                                put("playbackSessionId", id)
+                                put("serverConnectionConfigId", serverConnectionConfigId)
+                                put("trackStartOffsetMs", audioTrack.startOffsetMs)
+                              }
+                      )
                     }
                     .build()
 

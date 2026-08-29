@@ -36,6 +36,12 @@ class AbsAudioPlayer : Plugin() {
   // Track foreground state to avoid flooding WebView with events while backgrounded
   private var isInForeground: Boolean = true
 
+  // Kept so teardown can tell this plugin's emitter from one a newer activity installed
+  private var clientEventEmitter: PlayerNotificationService.ClientEventEmitter? = null
+
+  // Set when the UI asked for a cast restore before the service was bound
+  private var isUiWaitingForCastRestore = false
+
   override fun load() {
     mainActivity = (activity as MainActivity)
     apiHandler = ApiHandler(mainActivity)
@@ -49,7 +55,7 @@ class AbsAudioPlayer : Plugin() {
     val foregroundServiceReady : () -> Unit = {
       playerNotificationService = mainActivity.foregroundService
 
-      playerNotificationService.clientEventEmitter = (object : PlayerNotificationService.ClientEventEmitter {
+      clientEventEmitter = (object : PlayerNotificationService.ClientEventEmitter {
         override fun onPlaybackSession(playbackSession: PlaybackSession) {
           notifyListeners("onPlaybackSession", JSObject(jacksonMapper.writeValueAsString(playbackSession)))
         }
@@ -116,7 +122,13 @@ class AbsAudioPlayer : Plugin() {
         }
       })
 
-      MediaEventManager.clientEventEmitter = playerNotificationService.clientEventEmitter
+      playerNotificationService.clientEventEmitter = clientEventEmitter
+      MediaEventManager.clientEventEmitter = clientEventEmitter
+
+      if (isUiWaitingForCastRestore) {
+        isUiWaitingForCastRestore = false
+        playerNotificationService.restoreCastPlayback()
+      }
     }
     mainActivity.pluginCallback = foregroundServiceReady
   }
@@ -125,6 +137,17 @@ class AbsAudioPlayer : Plugin() {
     val ret = JSObject()
     ret.put("value", value)
     notifyListeners(evtName, ret)
+  }
+
+  override fun handleOnDestroy() {
+    // The emitter closes over this plugin and its webview, which the service outlives while
+    // casting. Only if it is still ours: a recreated activity installs its own.
+    if (::playerNotificationService.isInitialized && playerNotificationService.clientEventEmitter === clientEventEmitter) {
+      playerNotificationService.clientEventEmitter = null
+      MediaEventManager.clientEventEmitter = null
+    }
+
+    super.handleOnDestroy()
   }
 
   override fun handleOnPause() {
@@ -445,6 +468,18 @@ class AbsAudioPlayer : Plugin() {
         Log.d(tag, "CAST REQUEST SESSION ON JOIN")
       }
     })
+  }
+
+  /** The UI is up - its listeners exist and the server is connected, which a cast restore needs. */
+  @PluginMethod
+  fun onReady(call: PluginCall) {
+    mainActivity.runOnUiThread {
+      // Remembered rather than dropped when the service is not bound yet
+      if (::playerNotificationService.isInitialized) playerNotificationService.restoreCastPlayback()
+      else isUiWaitingForCastRestore = true
+
+      call.resolve()
+    }
   }
 
   @PluginMethod

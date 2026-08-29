@@ -290,6 +290,14 @@ export default {
     onReady() {
       // The UI is reporting elsewhere we are ready
       this.isReady = true
+
+      // The native player hands back cast playback from here, including a session on a receiver
+      if (this.$platform === 'android') {
+        AbsAudioPlayer.onReady().catch((error) => {
+          console.error('Failed to restore cast playback', error)
+        })
+      }
+
       this.notifyOnReady()
     },
     notifyOnReady() {

@@ -3,6 +3,7 @@ package com.audiobookshelf.app.player
 import android.annotation.SuppressLint
 import android.os.Looper
 import android.util.Log
+import com.audiobookshelf.app.plugins.AbsLogger
 import kotlin.math.roundToInt
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -58,12 +59,38 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
   private var pendingVolumeSetAt: Long = 0L
 
   var currentMediaItems:List<MediaItem> = mutableListOf()
-  var remoteMediaClient:RemoteMediaClient? = null
+
+  // Callbacks carrying any other session are from one that is already gone
+  private var castSession: CastSession? = null
+
+  // A play or pause that arrived while no client was there, sent once the session is back
+  private var pendingPlayWhenReady: Boolean? = null
+
+  // Runs on every media status the receiver reports until it can decide
+  private var pendingStatusCallback: (() -> Boolean)? = null
+
+  /**
+   * Asks the receiver what it is playing until [onStatus] can decide. A status can arrive before
+   * the receiver has settled; [onStatus] returns false for those and is called again on the next.
+   */
+  fun requestReceiverStatus(onStatus: () -> Boolean) {
+    pendingStatusCallback = onStatus
+
+    // A cached status can still describe the session before this one
+    remoteMediaClient?.requestStatus()
+  }
+
+  private fun consumePendingStatusCallback() {
+    val onStatus = pendingStatusCallback ?: return
+    if (onStatus()) pendingStatusCallback = null
+  }
+
   /**
    * Called when the cast session is over for good. Deliberately not on suspension: the receiver
    * keeps playing then and the framework reconnects.
    */
   var onCastSessionEnded: (() -> Unit)? = null
+  var remoteMediaClient:RemoteMediaClient? = null
   var myCurrentTimeline: CastTimeline
   val timelineTracker: CastTimelineTracker
   val period: Timeline.Period
@@ -133,6 +160,7 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
     }
 
     currentMediaItems = mediaItems
+    lastReportedPositionMs = startTime
 
     var mediaQueueItems = mediaItems.map { toMediaQueueItem(it) }
 
@@ -163,6 +191,12 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
     return (mediaItem.localConfiguration!!.tag as MediaQueueItem?)!!
   }
 
+  private fun detachRemoteMediaClient() {
+    remoteMediaClient?.unregisterCallback(statusListener)
+    remoteMediaClient?.removeProgressListener(statusListener)
+    remoteMediaClient = null
+  }
+
   @JvmName("setRemoteMediaClient1")
   private fun setRemoteMediaClient(remoteMediaClient: RemoteMediaClient?) {
     if (this.remoteMediaClient === remoteMediaClient) {
@@ -178,9 +212,11 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
       remoteMediaClient.registerCallback(statusListener)
       remoteMediaClient.addProgressListener(statusListener, PROGRESS_REPORT_PERIOD_MS)
       updateInternalStateAndNotifyIfChanged()
+
+      // A client can attach later than the request, so a waiting one asks again here
+      if (pendingStatusCallback != null) remoteMediaClient.requestStatus()
     } else {
       updateTimelineAndNotifyIfChanged()
-      onCastSessionEnded?.invoke()
     }
   }
 
@@ -585,11 +621,21 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
   }
 
   override fun setPlayWhenReady(playWhenReady: Boolean) {
+    // A suspended session has no client, but this player stays the current one for the whole
+    // reconnect window, so what arrives meanwhile is remembered and sent once it is back
+    val client = remoteMediaClient
+    if (client == null) {
+      Log.w(tag, "setPlayWhenReady: No remote media client, remembering $playWhenReady")
+      pendingPlayWhenReady = playWhenReady
+      return
+    }
+
     setPlayerStateAndNotifyIfChanged(
       playWhenReady, PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST, playbackState)
 
     listeners.flushEvents()
-    val pendingResult: PendingResult<RemoteMediaClient.MediaChannelResult> = if (playWhenReady) remoteMediaClient!!.play() else remoteMediaClient!!.pause()
+
+    val pendingResult: PendingResult<RemoteMediaClient.MediaChannelResult> = if (playWhenReady) client.play() else client.pause()
 
     val resultCb = ResultCallback<RemoteMediaClient.MediaChannelResult?> {
       updatePlayerStateAndNotifyIfChanged()
@@ -720,7 +766,10 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
 
   override fun stop() {
     Log.d(tag, "stop CastPlayer")
-    currentPlaybackState = Player.STATE_IDLE
+
+    // Reported, not just recorded, or the progress syncer keeps counting for this player
+    setPlayerStateAndNotifyIfChanged(
+      false, PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST, Player.STATE_IDLE)
     remoteMediaClient?.stop()
   }
 
@@ -731,7 +780,10 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
   override fun release() {
     val sessionManager = castContext.sessionManager
     sessionManager.removeSessionManagerListener(statusListener, CastSession::class.java)
-    sessionManager.endCurrentSession(false)
+    detachRemoteMediaClient()
+
+    // Deliberately does not end the cast session: this also runs when the app is swiped out of
+    // recents, and the receiver should keep playing. Ending one is a user decision.
   }
 
   override fun getCurrentTracks(): Tracks {
@@ -772,7 +824,14 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
   }
 
   override fun getCurrentPosition(): Long {
-    return remoteMediaClient?.approximateStreamPosition ?: 0L
+    val position = remoteMediaClient?.approximateStreamPosition
+    if (position != null) {
+      lastReportedPositionMs = position
+      return position
+    }
+
+    // No client to ask while suspended; zero would have the syncer overwrite the real progress
+    return lastReportedPositionMs
   }
 
   override fun getBufferedPosition(): Long {
@@ -923,6 +982,19 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
     }
   }
 
+  /** The session is over - it ended outright, or it never came back from a suspension. */
+  private fun endSession(session: CastSession) {
+    if (session !== castSession) return
+
+    castSession = null
+    pendingPlayWhenReady = null
+
+    // Not through setRemoteMediaClient: after a suspension it sees no change and skips the rest
+    detachRemoteMediaClient()
+    updateTimelineAndNotifyIfChanged()
+    onCastSessionEnded?.invoke()
+  }
+
   inner class StatusListener() : RemoteMediaClient.Callback(), SessionManagerListener<CastSession>, RemoteMediaClient.ProgressListener {
     val TAG = "StatusListener"
 
@@ -949,6 +1021,10 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
       }
 
       updateInternalStateAndNotifyIfChanged()
+
+      // After the internal state: a takeover deciding on the state before it would turn the
+      // session down while the receiver already reports buffering
+      consumePendingStatusCallback()
     }
 
     override fun onMetadataUpdated() {}
@@ -965,27 +1041,40 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
     // SessionManagerListener implementation.
     override fun onSessionStarted(castSession: CastSession, s: String) {
       Log.d(TAG, "StatusListener onSessionStarted")
+      this@CastPlayer.castSession = castSession
       setRemoteMediaClient(castSession.remoteMediaClient)
     }
 
     override fun onSessionResumed(castSession: CastSession, b: Boolean) {
+      AbsLogger.info(TAG, "onSessionResumed: Cast session is back")
+      this@CastPlayer.castSession = castSession
       setRemoteMediaClient(castSession.remoteMediaClient)
+
+      // Whatever was pressed while the connection was gone
+      pendingPlayWhenReady?.let {
+        pendingPlayWhenReady = null
+        setPlayWhenReady(it)
+      }
     }
 
     override fun onSessionEnded(castSession: CastSession, i: Int) {
       Log.d(TAG, "StatusListener onSessionEnded")
-      setRemoteMediaClient(null)
+      endSession(castSession)
     }
 
     override fun onSessionSuspended(castSession: CastSession, i: Int) {
-      setRemoteMediaClient(null)
+      // Not a session end: the receiver plays on and the framework reconnects, so only the client
+      // is let go
+      if (castSession !== this@CastPlayer.castSession) return
+
+      AbsLogger.info(TAG, "onSessionSuspended: Cast session suspended, waiting for it to resume")
+      detachRemoteMediaClient()
     }
 
     override fun onSessionResumeFailed(castSession: CastSession, statusCode: Int) {
-      Log.e(
-        TAG,
-        "Session resume failed. Error code "
-          + statusCode)
+      AbsLogger.error(TAG, "onSessionResumeFailed: Cast session did not come back (error code $statusCode)")
+      // Or the player stays without a client for good: no position, no control, no way back
+      endSession(castSession)
     }
 
     override fun onSessionStarting(castSession: CastSession) {
@@ -994,6 +1083,7 @@ class CastPlayer(var castContext: CastContext) : BasePlayer() {
     }
 
     override fun onSessionStartFailed(castSession: CastSession, statusCode: Int) {
+      pendingPlayWhenReady = null
       Log.e(
         TAG,
         ("Session start failed. Error code "

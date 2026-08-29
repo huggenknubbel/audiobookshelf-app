@@ -102,6 +102,7 @@ class CastManager constructor(val mainActivity:Activity) {
   }
 
   fun startRouteScan(connListener:ChromecastListener) {
+
     val callback = object : ScanCallback() {
       override fun onRouteUpdate(routes: List<MediaRouter.RouteInfo>?) {
         Log.d(tag, "CAST On ROUTE UPDATED ${routes?.size} | ${getContext().castState}")
@@ -249,8 +250,7 @@ class CastManager constructor(val mainActivity:Activity) {
         Log.d(tag, "CAST SESSION STARTED ${castSession.castDevice?.friendlyName}")
         getSessionManager()?.removeSessionManagerListener(this, CastSession::class.java)
 
-        // The player belongs to the service, which created it at startup. Only the switch is a
-        // user action, and that is what this listener is for.
+        // The player belongs to the service; only the switch to it is a user action
         switchToPlayer(true)
       }
 

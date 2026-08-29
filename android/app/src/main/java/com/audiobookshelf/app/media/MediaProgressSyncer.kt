@@ -39,6 +39,9 @@ class MediaProgressSyncer(
   private var failedSyncs: Int = 0
 
   var currentPlaybackSession: PlaybackSession? = null // copy of pb session currently syncing
+
+  // Set only for a cast session picked up paused, which never starts the clock and therefore has no
+  // sync of its own to close with. Cleared as soon as anything normal happens to the syncer.
   var currentLocalMediaProgress: LocalMediaProgress? = null
 
   private val currentDisplayTitle
@@ -102,6 +105,34 @@ class MediaProgressSyncer(
                 }
               }
             }
+  }
+
+  /**
+   * Writes the position of a cast session the syncer never ran for. Passed in rather than read
+   * from here, which may already belong to another session.
+   *
+   * @param currentTime where the receiver is, which is newer than what the session carries
+   */
+  fun syncCastSessionPosition(playbackSession: PlaybackSession, currentTime: Double, cb: () -> Unit) {
+    playbackSession.currentTime = currentTime
+
+    // Saved before anything can turn the request down, so the position stays recoverable
+    DeviceManager.dbManager.savePlaybackSession(playbackSession)
+
+    val config = DeviceManager.getServerConnectionConfig(playbackSession.serverConnectionConfigId)
+    if (playbackSession.isLocal || config == null || config.id != DeviceManager.serverConnectionConfigId) {
+      return cb()
+    }
+
+    // No listening time: nothing was played while this session sat here paused
+    val syncData = MediaProgressSyncData(0L, playbackSession.duration, currentTime)
+    AbsLogger.info(tag, "syncCastSessionPosition: Writing position $currentTime for session ${playbackSession.id}")
+
+    apiHandler.sendProgressSync(playbackSession.id, syncData) { success, errorMsg ->
+      if (success) DeviceManager.dbManager.removePlaybackSession(playbackSession.id)
+      else AbsLogger.error(tag, "syncCastSessionPosition: Failed ($errorMsg)")
+      cb()
+    }
   }
 
   fun play(playbackSession: PlaybackSession) {
@@ -235,6 +266,13 @@ class MediaProgressSyncer(
     }
     val listeningTimeToAdd = diffSinceLastSync / 1000L
 
+    // A session taken over from a receiver can outlive a server switch, and writing it to whichever
+    // server is connected now would hit an unrelated session there. Only the request is skipped.
+    val belongsToAnotherServer =
+            playerNotificationService.getMediaPlayer() == "cast-player" &&
+                    currentPlaybackSession?.serverConnectionConfigId.orEmpty() !=
+                            DeviceManager.serverConnectionConfigId
+
     val syncData = MediaProgressSyncData(listeningTimeToAdd, currentPlaybackDuration, currentTime)
     currentPlaybackSession?.syncData(syncData)
 
@@ -295,6 +333,11 @@ class MediaProgressSyncer(
           cb(SyncResult(false, null, null))
         }
       }
+    } else if (belongsToAnotherServer) {
+      AbsLogger.info(tag, "sync: Session $currentSessionId belongs to another server, saved locally only")
+      // Counted onto the session already, so the clock restarts instead of piling up every tick
+      lastSyncTime = System.currentTimeMillis()
+      cb(SyncResult(false, null, null))
     } else if (hasNetworkConnection && shouldSyncServer) {
       AbsLogger.info("MediaProgressSyncer", "sync: Sending progress sync to server (title: \"$currentDisplayTitle\") (currentTime: $currentTime) (session id: ${currentSessionId}) (${DeviceManager.serverConnectionConfigName})")
 
